@@ -79,9 +79,11 @@ class GIN(torch.nn.Module):
         if atom:
             self.x_embedding1 = torch.nn.Embedding(120, emb_dim)
             self.x_embedding2 = torch.nn.Embedding(3, emb_dim)
+            self.x_embedding3 = torch.nn.Embedding(30, emb_dim)
 
             torch.nn.init.xavier_uniform_(self.x_embedding1.weight.data)
             torch.nn.init.xavier_uniform_(self.x_embedding2.weight.data)
+            torch.nn.init.xavier_uniform_(self.x_embedding3.weight.data)
         else:
             self.embedding = nn.Embedding(1108, emb_dim)
 
@@ -146,21 +148,22 @@ class MolEmbedding(torch.nn.Module):
             nn.Linear(emb_dim, emb_dim),  # projection
         )
 
-        self.frag_pred = nn.Sequential(
-            nn.Linear(emb_dim, emb_dim),  # projection
-            nn.Linear(emb_dim, 1000)
-        )
-
-        self.tree_pred = nn.Sequential(
-            nn.Linear(emb_dim, emb_dim),  # projection
-            nn.Linear(emb_dim, 3000)
-        )
+        # self.frag_pred = nn.Sequential(
+        #     nn.Linear(emb_dim, emb_dim),  # projection
+        #     nn.Linear(emb_dim, 1000)
+        # )
+        #
+        # self.tree_pred = nn.Sequential(
+        #     nn.Linear(emb_dim, emb_dim),  # projection
+        #     nn.Linear(emb_dim, 3000)
+        # )
 
         self.pool = global_mean_pool
 
     def forward(self, x, edge_index, batch, edge_attr=None):
         x = self.gnn(x, edge_index, edge_attr)
-        return self.proj(x), self.pool(self.frag_pred(x), batch), self.pool(self.tree_pred(x), batch)
+        return self.proj(x)
+        # , self.pool(self.frag_pred(x), batch), self.pool(self.tree_pred(x), batch)
 
 
 class FragEmbedding(torch.nn.Module):
@@ -192,13 +195,13 @@ from torch_scatter import scatter
 from torch.nn import CrossEntropyLoss, L1Loss
 from tqdm import tqdm
 from info_nce import InfoNCE
-
+from loader import generate_matching_matrix
 import argparse
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Predictive pretraining')
     parser.add_argument('--root', type=str, default='our_dataset3/', help='root for preparing and loading pretraining data.')
-    parser.add_argument('--device', type=int, default=0, help='gpu id.')
+    parser.add_argument('--device', type=int, default=1, help='gpu id.')
     parser.add_argument('--epoch', type=int, default=100, help='number of training epochs.')
     parser.add_argument('--batchsize', type=int, default=256, help='batch size.')
     parser.add_argument('--dim', type=int, default=300, help='number of hidden dimensions.')
@@ -225,11 +228,24 @@ if __name__ == '__main__':
 
     frag_model.to(device)
 
+    node_pre_model = nn.Sequential(
+        nn.Linear(args.dim * 2, 1),
+        nn.Sigmoid()
+    ).to(device)
+
+    frag_pre_model = nn.Sequential(
+        nn.Linear(args.dim * 2, 1),
+        nn.Sigmoid()
+    ).to(device)
+
     criterion_frag = L1Loss()
     criterion_tree = CrossEntropyLoss()
     criterion_contrastive = InfoNCE()
-    optimizer = AdamW(list(mol_model.parameters()) + list(frag_model.parameters()),
+    criterion_pre = nn.BCELoss()
+
+    optimizer = AdamW(list(mol_model.parameters()) + list(frag_model.parameters()) + list(node_pre_model.parameters()) + list(frag_pre_model.parameters()),
                       lr=args.lr)
+
     scheduler = ReduceLROnPlateau(optimizer,
                                   patience=5)
 
@@ -239,20 +255,43 @@ if __name__ == '__main__':
 
         mol_model.train()
         frag_model.train()
+        frag_pre_model.train()
 
         cum_loss = 0
 
         for step, batch in enumerate(tqdm(loader, desc="Train")):
             batch = batch.to(device)
 
-            atom_embedding, frag_pred, tree_pred = mol_model(batch.x, batch.edge_index, batch.node_batch,
+            atom_embedding = mol_model(batch.x, batch.edge_index, batch.node_batch,
                                                              batch.edge_attr)
 
             atom_sum_embedding = scatter(atom_embedding, batch.map, dim=0, reduce="mean")
 
+            mol_embedding  = scatter(atom_embedding,batch.node_batch,dim=0, reduce='mean')
+
             frag_embedding = frag_model(batch.frag.squeeze(), batch.frag_edge_index)
 
-            loss =  criterion_contrastive(atom_sum_embedding, frag_embedding)
+            frag_mol_embedding,frag_label = generate_matching_matrix(frag_embedding , mol_embedding , batch.frag_batch)
+            frag_label = frag_label.to(device)
+
+            # node_frag_embeddings , node_labels = [] , []
+            # for i in range(len(batch.my_map)):
+            #     node_frag_embedding, node_label = generate_matching_matrix(atom_embedding[batch.node_batch == i , :],
+            #                                                                frag_embedding[batch.frag_batch == i,:] ,
+            #                                                                batch.my_map[i])
+            #     node_frag_embeddings.append(node_frag_embedding)
+            #     node_labels.append(node_label)
+            # node_frag_embeddings = torch.cat(node_frag_embeddings, dim=0)
+            # node_labels = torch.cat(node_labels, dim=0)
+            #
+            # node_frag_embeddings = node_frag_embeddings.to(device)
+            # node_labels = node_labels.to(device)
+
+            frag_pred = frag_pre_model(frag_mol_embedding)
+
+            # node_pred = node_pre_model(node_frag_embeddings)
+
+            loss =  criterion_contrastive(atom_sum_embedding, frag_embedding) + criterion_pre(frag_pred,frag_label) #+ criterion_pre(node_pred , node_labels)
 
             optimizer.zero_grad()
             loss.backward()
@@ -264,7 +303,7 @@ if __name__ == '__main__':
         print("LOSS ", cum_loss / step)
 
         if args.save_path and (epoch+1)%10==0:
-            save_path = args.save_path + '/final3_epoch{}.pth'.format(epoch + 1)
+            save_path = args.save_path + '/new_final3_epoch{}.pth'.format(epoch + 1)
             torch.save({
                 'mol_gnn': mol_model.gnn.state_dict(),
                 'frag_gnn': frag_model.gnn.state_dict(),

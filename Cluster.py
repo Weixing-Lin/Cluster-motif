@@ -81,9 +81,11 @@ class GIN(torch.nn.Module):
         if atom:
             self.x_embedding1 = torch.nn.Embedding(120, emb_dim)
             self.x_embedding2 = torch.nn.Embedding(3, emb_dim)
+            self.x_embedding3 = torch.nn.Embedding(30, emb_dim)
 
             torch.nn.init.xavier_uniform_(self.x_embedding1.weight.data)
             torch.nn.init.xavier_uniform_(self.x_embedding2.weight.data)
+            torch.nn.init.xavier_uniform_(self.x_embedding3.weight.data)
         else:
             self.embedding = nn.Embedding(908, emb_dim)
 
@@ -110,7 +112,7 @@ class GIN(torch.nn.Module):
             raise ValueError("unmatched number of arguments.")
 
         if self.atom:
-            x = self.x_embedding1(x[:, 0]) + self.x_embedding2(x[:, 1])
+            x = self.x_embedding1(x[:, 0]) + self.x_embedding2(x[:, 1])+ self.x_embedding3(x[:, 2])
         else:
             x = self.embedding(x)
 
@@ -296,10 +298,10 @@ if __name__ == '__main__':
     parser.add_argument('--batchsize', type=int, default=256, help='batch size.')
     parser.add_argument('--dim', type=int, default=300, help='number of hidden dimensions.')
     parser.add_argument('--lr', type=float, default=0.001, help='learning rate.')
-    parser.add_argument('--mol_layers', type=int, default=5, help='number of mol gnn layers.')
+    parser.add_argument('--mol_layers', type=int, default=2, help='number of mol gnn layers.')
     parser.add_argument('--frag_layers', type=int, default=2, help='number of frag gnn layers.')
     parser.add_argument('--alpha', type=float, default=0.4, help='weight hyperparameter.')
-    parser.add_argument('--save_path', type=str, default='Model/One5_L250.pth', help='path to save pretrained models.')
+    parser.add_argument('--save_path', type=str, default='Model/New2_L210.pth', help='path to save pretrained models.')
     args = parser.parse_args()
 
     dataset = MoleculePretrainDataset(root=args.root)
@@ -316,29 +318,29 @@ if __name__ == '__main__':
 
     mol_model.to(device)
 
-    dataset = MoleculePretrainDataset(root=args.root)
+    optimizer = AdamW(list(mol_model.parameters()),
+                      lr=args.lr)
 
     tracker = TensorFrequencyTracker()
     mol_num = 0
     motif_num = 0
     mol_motifs = []
     for mol_idx in range(len(dataset)):
+
+        mol_model.train()
+
+
         data = dataset.get(mol_idx)
         data.to(device)
         mol = smi2mol(data.smiles)
         mol_num+=1
         mol_x = mol_model(data.x,data.edge_index,data.edge_attr)
         mol_embedding = F.normalize(mol_x, p=2, dim=1)
-        # cluster_num = mol_embedding.shape[0]//10
-        # if cluster_num < 2:
-        #     cluster_num = 2
-        # cluster_matrix, cluster_cen = k_means(mol_embedding,cluster_num,num_iterations=100)
-        # mol_smi = cluster_matrix @ cluster_matrix.T
         mol_smi = F.sigmoid(mol_embedding @ mol_embedding.T)
         mol_smi.to(device)
         mol_adj = triples_to_adjacency_matrix(data.edge_index,data.x.shape[0]).to(device)
 
-        mol_new_adj = torch.where((mol_adj * mol_smi) >= 0.6, torch.tensor(1.0, device=device),
+        mol_new_adj = torch.where((mol_adj * mol_smi) >= 0.55, torch.tensor(1.0, device=device),
                               torch.tensor(0.0, device=device))
         motifs = extract_connected_subgraphs(mol_new_adj)
         mol_motifs.append(motifs)
@@ -350,12 +352,57 @@ if __name__ == '__main__':
             smi = mol2smi(submol)
             mol_atom_num = submol.GetNumAtoms()
             tracker.add_smiles(smi,mol_atom_num)
-        if mol_num%1000 == 0:
+        if mol_num%10000 == 0:
             frequencies1 = tracker.get_frequencies_and_lengths()
     frequencies = tracker.get_frequencies_and_lengths()
 
-    with open("vocab3.txt","w") as file:
+    with open("vocab4.txt","w") as file:
         file.write(str(frequencies))
+
+    all_elements = [
+        'H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F', 'Ne',
+        'Na', 'Mg', 'Al', 'Si', 'P', 'S', 'Cl', 'Ar', 'K', 'Ca',
+        'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn',
+        'Ga', 'Ge', 'As', 'Se', 'Br', 'Kr', 'Rb', 'Sr', 'Y', 'Zr',
+        'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
+        'Sb', 'I', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd',
+        'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb',
+        'Lu', 'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au', 'Hg',
+        'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th',
+        'Pa', 'U', 'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm',
+        'Md', 'No', 'Lr', 'Rf', 'Db', 'Sg', 'Bh', 'Hs', 'Mt', 'Ds',
+        'Rg', 'Cn', 'Uut', 'Fl', 'Uup', 'Lv', 'Uus', 'Uuo'
+    ]
+
+    input_file = "vocab4.txt"  # 输入文件路径
+    output_file = "vocab3_final.txt"  # 输出文件路径
+
+    # 读取数据并转换格式
+    with open(input_file, "r", encoding="utf-8") as file:
+        data = eval(file.read())  # 读取并解析数据（假设是合法的 Python 格式）
+
+    # 提取已存在的化学元素
+    existing_smiles = {item[0] for item in data}
+
+    # 找出不包含在文件内部的化学元素
+    missing_elements = set(all_elements) - existing_smiles
+
+    # 转换格式并写入新文件
+    with open(output_file, "w", encoding="utf-8") as file:
+        # 在文件的第一行添加 {"kekulize": false}
+        file.write('{"kekulize": false}\n')
+
+        # 写入数据
+        for item in data:
+            smile, frequency, length = item
+            file.write(f"{smile}\t{length}\t{frequency}\n")
+
+        # 添加不包含的化学元素，长度为1，频率为10，且加上[]
+        for element in missing_elements:
+            if element == 'B':
+                file.write(f"{element}\t1\t100\n")
+            else:
+                file.write(f"[{element}]\t1\t100\n")
 
     # sum2 = 0
     # for mo in frequencies:
@@ -432,18 +479,5 @@ if __name__ == '__main__':
 
 
 
-# # 假设你的数据存储在一个文件中
-# input_file = "vocab3.txt"  # 输入文件路径
-# output_file = "vocab3_final.txt"  # 输出文件路径
-#
-# # 读取数据并转换格式
-# with open(input_file, "r", encoding="utf-8") as file:
-#     data = eval(file.read())  # 读取并解析数据（假设是合法的 Python 格式）
-#
-# # 转换格式并写入新文件
-# with open(output_file, "w", encoding="utf-8") as file:
-#     for item in data:
-#         smile, frequency, length = item
-#         file.write(f"{smile}\t{length}\t{frequency}\n")
 
 

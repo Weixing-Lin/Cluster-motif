@@ -66,7 +66,7 @@ def mol_to_graph_data_obj_simple(mol):
     for atom in mol.GetAtoms():
         atom_feature = [allowable_features['possible_atomic_num_list'].index(
             atom.GetAtomicNum())] + [allowable_features[
-            'possible_chirality_list'].index(atom.GetChiralTag())]
+            'possible_chirality_list'].index(atom.GetChiralTag())] + [atom.GetDegree()]
         atom_features_list.append(atom_feature)
     x = torch.tensor(np.array(atom_features_list), dtype=torch.long)
 
@@ -1146,7 +1146,7 @@ def _load_sider_dataset(input_path):
     labels = labels.replace(0, -1)
     assert len(smiles_list) == len(rdkit_mol_objs_list)
     assert len(smiles_list) == len(labels)
-    return smiles_list, rdkit_mol_objs_list, labels.value
+    return smiles_list, rdkit_mol_objs_list, labels.values
 
 def _load_toxcast_dataset(input_path):
     """
@@ -1322,6 +1322,43 @@ def create_all_datasets():
     dataset = MoleculeDataset(root = "dataset/zinc_standard_agent", dataset="zinc_standard_agent")
     print(dataset)
 
+
+def generate_matching_matrix(node_embeddings, graph_embeddings, node_to_graph):
+    """
+    将节点嵌入和图嵌入拼接，并生成指示标志矩阵。
+
+    参数：
+    - node_embeddings: 节点嵌入矩阵，形状为 (N, d)
+    - graph_embeddings: 图嵌入矩阵，形状为 (M, d_g)
+    - node_to_graph: 节点所属图索引，形状为 (N,)
+
+    返回：
+    - result_matrix: 拼接后的矩阵，形状为 (N * M, d + d_g + 1)
+    - labels: 标签向量，形状为 (N * M,)
+               1 表示节点属于对应图，0 表示不属于。
+    """
+    N, d = node_embeddings.shape
+    M, d_g = graph_embeddings.shape
+
+    # 扩展节点和图的维度
+    node_expanded = node_embeddings.unsqueeze(1).expand(-1, M, -1)  # (N, M, d)
+    graph_expanded = graph_embeddings.unsqueeze(0).expand(N, -1, -1)  # (N, M, d_g)
+
+    # 创建标志矩阵
+    flags = torch.zeros(N, M)  # (N, M)
+    # num = min(node_to_graph)
+    flags[torch.arange(N), node_to_graph] = 1  # 设置所属图的标志为 1
+
+    # 拼接节点嵌入、图嵌入和标志
+    result_matrix = torch.cat([node_expanded, graph_expanded], dim=2)  # (N, M, d + d_g + 1)
+
+    # 将结果展平为 2D 矩阵
+    result_matrix = result_matrix.reshape(-1, d + d_g )  # (N * M, d + d_g + 1)
+
+    # 展平标签
+    labels = flags.reshape(-1)  # (N * M,)
+
+    return result_matrix, labels.unsqueeze(1)
 
 # test MoleculeDataset object
 if __name__ == "__main__":

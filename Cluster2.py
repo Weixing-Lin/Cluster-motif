@@ -7,6 +7,7 @@ import torch.nn.functional as F
 import pandas as pd
 import numpy as np
 import networkx as nx
+from rdkit import Chem
 
 class GINConv(MessagePassing):
     """
@@ -164,33 +165,9 @@ def triples_to_adjacency_matrix(triples, num_nodes, directed=False):
     return torch.tensor(adj_matrix)
 
 
-
-
-
-class TensorFrequencyTracker:
-    def __init__(self):
-        self.tensor_dict = {}  # 用于保存 tensor 和其频率
-
-    def add_tensor(self, new_tensor):
-        # 将 tensor 转换为元组以便于哈希
-        tensor_tuple = tuple(new_tensor.tolist())
-
-        if tensor_tuple in self.tensor_dict:
-            # 如果 tensor 已存在，增加其频率
-            self.tensor_dict[tensor_tuple] += 1
-        else:
-            # 如果 tensor 不存在，添加到字典中并初始化频率为 1
-            self.tensor_dict[tensor_tuple] = 1
-
-    def get_frequencies(self):
-        return self.tensor_dict
-
-def extract_connected_subgraphs(subgraph_adjs,subgraph_features,
-                                adj_matrix, node_features, smi_matrix,
-                                device, threshold=0.8, large_subgraph_threshold=10):
-    # smi_uni = F.softmax(smi_matrix, dim=-1) * smi_matrix.shape[0]
-    mol_new_adj = torch.where((adj_matrix * smi_matrix) >= threshold, torch.tensor(1.0, device=device),
-                              torch.tensor(0.0, device=device))
+def extract_connected_subgraphs(mol_new_adj):
+    # 初始化返回的子图索引列表
+    subgraph_indices = []
     num_nodes = mol_new_adj.shape[0]
     G = nx.Graph()
 
@@ -200,26 +177,66 @@ def extract_connected_subgraphs(subgraph_adjs,subgraph_features,
             if mol_new_adj[i, j] != 0:  # 有边
                 G.add_edge(i, j)
 
-    # 遍历连通子图
+    # 获取所有连接的子图
     for subgraph in nx.connected_components(G):
-        # 获取当前子图的节点索引
+        # 将每个子图的节点索引保存为列表
         sub_nodes = list(subgraph)
-        sub_nodes.sort()  # 排序确保一致性
+        sub_nodes.sort()  # 可选：对节点索引排序
+        subgraph_indices.append(sub_nodes)
 
-        # 检查子图大小
-        if len(sub_nodes) > large_subgraph_threshold and threshold<0.6:
-            subgraph_adjs, subgraph_features = extract_connected_subgraphs(subgraph_adjs,subgraph_features,adj_matrix[np.ix_(sub_nodes, sub_nodes)], node_features[sub_nodes,:],
-                                                                           smi_matrix[np.ix_(sub_nodes, sub_nodes)], device, threshold+0.01, large_subgraph_threshold+1)
+    return subgraph_indices
+
+
+def k_means(X, k, num_iterations=100):
+    num_nodes, num_features = X.shape
+    X = torch.tensor(X, dtype=torch.float) if isinstance(X, np.ndarray) else X
+    centroids = X[torch.randperm(num_nodes)[:k]]
+
+    for _ in range(num_iterations):
+        # 计算每个节点到质心的距离
+        distances = torch.cdist(X, centroids)
+        # 分配每个节点到最近的质心
+        cluster_assignments = torch.argmin(distances, dim=1)
+
+        # 更新质心
+        new_centroids = torch.stack([
+            X[cluster_assignments == i].mean(dim=0) if (cluster_assignments == i).any() else centroids[i]
+            for i in range(k)
+        ])
+
+        # 如果质心不再更新则停止
+        if torch.allclose(centroids, new_centroids):
+            break
+        centroids = new_centroids
+    cluster_assignments = F.one_hot(cluster_assignments, k).float()
+    return cluster_assignments, centroids
+
+class TensorFrequencyTracker:
+    def __init__(self):
+        self.smiles_dict = {}
+    def add_smiles(self, smiles, smiles_length):
+        if smiles in self.smiles_dict:
+            frequency, length = self.smiles_dict[smiles]
+            # indices.append(idx)
+            self.smiles_dict[smiles] = (frequency + 1, length)
         else:
-            # 如果子图大小小于等于10，直接使用原始的子图邻接矩阵和节点特征
-            sub_adj = mol_new_adj[np.ix_(sub_nodes, sub_nodes)]
-            sub_feat = node_features[sub_nodes]
+            self.smiles_dict[smiles] = (1, smiles_length)
 
-            # 将子图的邻接矩阵和特征矩阵保存到列表中
-            subgraph_adjs.append(sub_adj)
-            subgraph_features.append(sub_feat)
+    def get_frequencies_and_lengths(self):
+        sorted_by_freq = sorted(
+            self.smiles_dict.items(),
+            key=lambda x: x[1][0],  # 按频率排序
+            reverse=True
+        )
+        top_1000 = sorted_by_freq[:1000]
 
-    return subgraph_adjs, subgraph_features
+        final_sorted = sorted(
+            top_1000,
+            key=lambda x: (x[1][1], x[1][0]),  # (长度, 频率)
+            reverse=True
+        )
+        sorted_result = [(smiles, freq, length) for smiles, (freq, length) in final_sorted]
+        return sorted_result
 
 def adjacency_matrix_to_edges(adj_matrix):
     edges = []
@@ -234,6 +251,35 @@ def adjacency_matrix_to_edges(adj_matrix):
 
     return torch.tensor(edges)
 
+def smi2mol(smiles: str, kekulize=False, sanitize=True):
+    '''turn smiles to molecule'''
+    mol = Chem.MolFromSmiles(smiles, sanitize=sanitize)
+    if kekulize:
+        Chem.Kekulize(mol, True)
+    return mol
+
+def mol2smi(mol, canonical=True):
+    return Chem.MolToSmiles(mol, canonical=canonical)
+
+def get_submol(mol, atom_indices, kekulize=False):
+    if len(atom_indices) == 1:
+        atom_symbol = mol.GetAtomWithIdx(atom_indices[0]).GetSymbol()
+        if atom_symbol == 'Si':
+            atom_symbol = '[Si]'
+        elif atom_symbol == 'Na':
+            atom_symbol = '[Na+]'
+        return smi2mol(atom_symbol, kekulize)
+    aid_dict = { i: True for i in atom_indices }
+    edge_indices = []
+    for i in range(mol.GetNumBonds()):
+        bond = mol.GetBondWithIdx(i)
+        begin_aid = bond.GetBeginAtomIdx()
+        end_aid = bond.GetEndAtomIdx()
+        if begin_aid in aid_dict and end_aid in aid_dict:
+            edge_indices.append(i)
+    mol = Chem.PathToSubmol(mol, edge_indices)
+    return mol
+
 from prepare_data_old import MoleculePretrainDataset, mol_frag_collate
 from torch.utils.data import DataLoader
 from torch.optim import AdamW
@@ -243,7 +289,7 @@ import argparse
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Predictive pretraining')
-    parser.add_argument('--root', type=str, default='chem_dataset/',
+    parser.add_argument('--root', type=str, default='frag_dataset/',
                         help='root for preparing and loading pretraining data.')
     parser.add_argument('--device', type=int, default=0, help='gpu id.')
     parser.add_argument('--epoch', type=int, default=100, help='number of training epochs.')
@@ -253,7 +299,7 @@ if __name__ == '__main__':
     parser.add_argument('--mol_layers', type=int, default=3, help='number of mol gnn layers.')
     parser.add_argument('--frag_layers', type=int, default=2, help='number of frag gnn layers.')
     parser.add_argument('--alpha', type=float, default=0.4, help='weight hyperparameter.')
-    parser.add_argument('--save_path', type=str, default='Model/Second_10.pth', help='path to save pretrained models.')
+    parser.add_argument('--save_path', type=str, default='Model/Two3_L210.pth', help='path to save pretrained models.')
     args = parser.parse_args()
 
     dataset = MoleculePretrainDataset(root=args.root)
@@ -262,57 +308,179 @@ if __name__ == '__main__':
 
     device = torch.device("cuda:" + str(args.device)) if torch.cuda.is_available() else torch.device("cpu")
 
-    prop = args.alpha
-
-    mol_model_source = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
-    mol_model_target = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
+    soure_model = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
+    target_model = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
 
     check_points = torch.load(args.save_path, map_location=device)
 
-    mol_model_source.gnn.load_state_dict(check_points['mol_gnn_source'])
-    mol_model_target.gnn.load_state_dict(check_points['mol_gnn_target'])
+    soure_model.gnn.load_state_dict(check_points['soure_gnn'])
+    target_model.gnn.load_state_dict(check_points['target_gnn'])
 
-    mol_model_source.to(device)
-    mol_model_target.to(device)
-
-    dataset = MoleculePretrainDataset(root=args.root)
+    soure_model.to(device)
+    target_model.to(device)
 
     tracker = TensorFrequencyTracker()
     mol_num = 0
     motif_num = 0
-    for data in dataset:
+    mol_motifs = []
+    for mol_idx in range(len(dataset)):
+        data = dataset.get(mol_idx)
         data.to(device)
+        mol = smi2mol(data.smiles)
         mol_num+=1
-        mol_embedding_source = mol_model_source(data.x,data.edge_index,data.edge_attr)
-        mol_embedding_target = mol_model_target(data.x,data.edge_index,data.edge_attr)
-        mol_smi = F.cosine_similarity(mol_embedding_source.unsqueeze(1),
-                                             mol_embedding_target.unsqueeze(0),
-                                             dim=2)
-        mol_smi = mol_smi + torch.eye(mol_smi.shape[0]).to(device)
+        soure_mol_x = soure_model(data.x,data.edge_index,data.edge_attr)
+        target_mol_x = target_model(data.x,data.edge_index,data.edge_attr)
+        soure_mol_embedding = F.normalize(soure_mol_x, p=2, dim=1)
+        target_mol_embedding = F.normalize(target_mol_x, p=2, dim=1)
+        # cluster_num = mol_embedding.shape[0]//10
+        # if cluster_num < 2:
+        #     cluster_num = 2
+        # cluster_matrix, cluster_cen = k_means(mol_embedding,cluster_num,num_iterations=100)
+        # mol_smi = cluster_matrix @ cluster_matrix.T
+        mol_smi = F.sigmoid(soure_mol_embedding @ target_mol_embedding.T)
+        I_matrix = torch.eye(mol_smi.shape[0]).to(device)
+        mol_smi += I_matrix
+        # mol_smi.to(device)
         mol_adj = triples_to_adjacency_matrix(data.edge_index,data.x.shape[0]).to(device)
 
-        subgraph_adjs = []
-        subgraph_features = []
-        mol_smi = (mol_smi +1)/2
-        motifs = extract_connected_subgraphs(subgraph_adjs, subgraph_features, mol_adj, data.x, mol_smi, device, 0.5,
-                                             8)
-        for idx in range(len(motifs[0])):
-            print(motifs[0][idx].shape[0])
-            if motifs[0][idx].shape[0]==1:
-                motifs[1][idx][0][1] = 0
-                motif_uni_embedding = torch.mean(motifs[1][idx].float(), dim=0)
-                motif_num+=1
-                tracker.add_tensor(motif_uni_embedding)
-            else:
-                motif_a = motifs[0][idx]
-                motif_x = motifs[1][idx]
-                motif_edge = adjacency_matrix_to_edges(motif_a).to(device)
-                motif_embedding = mol_model_source(motif_x,motif_edge.T)
-                motif_uni_embedding = torch.mean(motif_embedding,dim=0)
-                motif_num+=1
-                tracker.add_tensor(motif_uni_embedding)
-    frequencies = tracker.get_frequencies()
-    print(frequencies)
+        mol_new_adj = torch.where((mol_adj * mol_smi) >= 0.5, torch.tensor(1.0, device=device),
+                              torch.tensor(0.0, device=device))
+        motifs = extract_connected_subgraphs(mol_new_adj)
+        mol_motifs.append(motifs)
+        for idx in range(len(motifs)):
+            submol = get_submol(mol,list(motifs[idx]))
+            if submol is None:
+                continue
+            motif_num += 1
+            smi = mol2smi(submol)
+            mol_atom_num = submol.GetNumAtoms()
+            tracker.add_smiles(smi,mol_atom_num)
+        if mol_num%10000 == 0:
+            frequencies1 = tracker.get_frequencies_and_lengths()
+    frequencies = tracker.get_frequencies_and_lengths()
 
-    print()
+    with open("vocab4.txt","w") as file:
+        file.write(str(frequencies))
+
+    all_elements = [
+        'H', 'He', 'Li', 'Be', 'B', 'C', 'N', 'O', 'F', 'Ne',
+        'Na', 'Mg', 'Al', 'Si', 'P', 'S', 'Cl', 'Ar', 'K', 'Ca',
+        'Sc', 'Ti', 'V', 'Cr', 'Mn', 'Fe', 'Co', 'Ni', 'Cu', 'Zn',
+        'Ga', 'Ge', 'As', 'Se', 'Br', 'Kr', 'Rb', 'Sr', 'Y', 'Zr',
+        'Nb', 'Mo', 'Tc', 'Ru', 'Rh', 'Pd', 'Ag', 'Cd', 'In', 'Sn',
+        'Sb', 'I', 'Te', 'Xe', 'Cs', 'Ba', 'La', 'Ce', 'Pr', 'Nd',
+        'Pm', 'Sm', 'Eu', 'Gd', 'Tb', 'Dy', 'Ho', 'Er', 'Tm', 'Yb',
+        'Lu', 'Hf', 'Ta', 'W', 'Re', 'Os', 'Ir', 'Pt', 'Au', 'Hg',
+        'Tl', 'Pb', 'Bi', 'Po', 'At', 'Rn', 'Fr', 'Ra', 'Ac', 'Th',
+        'Pa', 'U', 'Np', 'Pu', 'Am', 'Cm', 'Bk', 'Cf', 'Es', 'Fm',
+        'Md', 'No', 'Lr', 'Rf', 'Db', 'Sg', 'Bh', 'Hs', 'Mt', 'Ds',
+        'Rg', 'Cn', 'Uut', 'Fl', 'Uup', 'Lv', 'Uus', 'Uuo'
+    ]
+
+    input_file = "vocab24.txt"  # 输入文件路径
+    output_file = "vocab24_final.txt"  # 输出文件路径
+
+    # 读取数据并转换格式
+    with open(input_file, "r", encoding="utf-8") as file:
+        data = eval(file.read())  # 读取并解析数据（假设是合法的 Python 格式）
+
+    # 提取已存在的化学元素
+    existing_smiles = {item[0] for item in data}
+
+    # 找出不包含在文件内部的化学元素
+    missing_elements = set(all_elements) - existing_smiles
+
+    # 转换格式并写入新文件
+    with open(output_file, "w", encoding="utf-8") as file:
+        # 在文件的第一行添加 {"kekulize": false}
+        file.write('{"kekulize": false}\n')
+
+        # 写入数据
+        for item in data:
+            smile, frequency, length = item
+            file.write(f"{smile}\t{length}\t{frequency}\n")
+
+        # 添加不包含的化学元素，长度为1，频率为10，且加上[]
+        for element in missing_elements:
+            if element == 'B':
+                file.write(f"{element}\t1\t10\n")
+            else:
+                file.write(f"[{element}]\t1\t10\n")
+
+    # sum2 = 0
+    # for mo in frequencies:
+    #     nnn = mo[1]
+    #     sum2 += mo[1]
+    # aaa = 0
+    # bbb = 0
+    # while frequencies[-1][1]<200 and len(frequencies)>500:
+    #     motif = frequencies[-1][0]
+    #     mol_indices = frequencies[-1][3]
+    #     frequencies = frequencies[:-1]
+    #     if len(motif)<2:
+    #         continue
+    #     for idx in set(mol_indices):
+    #         data = dataset.get(idx)
+    #         data.to(device)
+    #         mol = smi2mol(data.smiles)
+    #         mol_num += 1
+    #         mol_x = mol_model(data.x, data.edge_index, data.edge_attr)
+    #         mol_embedding = F.normalize(mol_x, p=2, dim=1)
+    #         cluster_num = mol_embedding.shape[0] // 8
+    #         if cluster_num < 2:
+    #             cluster_num = 2
+    #         cluster_matrix, cluster_cen = k_means(mol_embedding, cluster_num, num_iterations=100)
+    #
+    #         mol_smi = cluster_matrix @ cluster_matrix.T
+    #         mol_smi.to(device)
+    #         mol_adj = triples_to_adjacency_matrix(data.edge_index, data.x.shape[0]).to(device)
+    #         motifs = mol_motifs[idx]
+    #         for motif_idx in range(len(motifs)):
+    #             submol = get_submol(mol, list(motifs[motif_idx]))
+    #             if submol is None:
+    #                 continue
+    #             smi = mol2smi(submol)
+    #
+    #             if smi == motif:
+    #                 bbb += 1
+    #
+    #                 motifs_idx = list(motifs[motif_idx])
+    #                 if len(motifs_idx)<2:
+    #                     continue
+    #                 motif_x = mol_x[motifs_idx]
+    #                 motif_embedding = F.normalize(motif_x, p = 2,dim=1)
+    #                 cluster_num = 2
+    #                 motif_cluster, _ = k_means(motif_embedding, cluster_num, num_iterations=100)
+    #                 motif_smi = motif_cluster @ motif_cluster.T
+    #                 motif_smi.to(device)
+    #                 motif_adj = mol_adj[motifs_idx,:][:,motifs_idx]
+    #                 sub_motifs = extract_connected_subgraphs(motif_smi * motif_adj)
+    #                 for sub_idx in range(len(sub_motifs)):
+    #                     sub_motif = get_submol(submol, list(sub_motifs[sub_idx]))
+    #                     if sub_motif is None:
+    #                         continue
+    #                     sub_smi = mol2smi(sub_motif)
+    #                     if sub_smi=='':
+    #                         continue
+    #                     aaa+=1
+    #                     try:
+    #                         motif_index = sorted_smi.index(sub_smi)
+    #                         smile, frequency,length,indices = frequencies[motif_index]
+    #                         indices.append(idx)
+    #                         frequencies[motif_index] = (smile, frequency+1,length,indices)
+    #                     except:
+    #                         frequencies.append((sub_smi,1,len(sub_smi),[idx]))
+    #     if frequencies[-1][1]>200:
+    #         frequencies = sorted(frequencies, key=lambda x:x[1], reverse=True)
+    # sum1 = 0
+    # for mo in frequencies:
+    #     sum1+=mo[1]
+    # frequencies = sorted(frequencies, key=lambda x: x[1], reverse=True)
+    # print(frequencies)
+    #
+    # print()
+
+
+
+
 

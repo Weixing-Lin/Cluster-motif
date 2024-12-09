@@ -70,7 +70,7 @@ class GIN(torch.nn.Module):
         node representations
     """
 
-    def __init__(self, num_layer, emb_dim, drop_ratio=0, atom=True):
+    def __init__(self, num_layer, emb_dim,input = 908, drop_ratio=0, atom=True):
         super(GIN, self).__init__()
         self.num_layer = num_layer
         self.drop_ratio = drop_ratio
@@ -85,7 +85,7 @@ class GIN(torch.nn.Module):
             torch.nn.init.xavier_uniform_(self.x_embedding1.weight.data)
             torch.nn.init.xavier_uniform_(self.x_embedding2.weight.data)
         else:
-            self.embedding = nn.Embedding(1108, emb_dim)
+            self.embedding = nn.Embedding(input, emb_dim)
 
         self.atom = atom
 
@@ -154,13 +154,14 @@ class GNN_graphpred(torch.nn.Module):
                  num_gnn_layers=5,
                  dropout=0.0,
                  graph_pooling="mean",
-                 atom=True):
+                 atom=True,
+                 input = 908):
         super(GNN_graphpred, self).__init__()
 
         self.gnn = GIN(num_layer=num_gnn_layers,
                        emb_dim=emb_dim,
                        drop_ratio=dropout,
-                       atom=atom)
+                       atom=atom,input= input)
 
         # Different kind of graph pooling
         if graph_pooling == "sum":
@@ -172,19 +173,13 @@ class GNN_graphpred(torch.nn.Module):
         else:
             raise ValueError("Invalid graph pooling type.")
 
-        self.graph_pred = nn.Sequential(
-            nn.Linear(emb_dim,emb_dim)
-        )
         self.dropout = nn.Dropout(p = dropout)
 
     def forward(self, x, edge_index, batch, edge_attr=None):
 
         x = self.gnn(x, edge_index, edge_attr)
-        # x = self.dropout(x)
         x = self.pool(x, batch)
-
         return x
-        # return self.graph_pred(x)
 
 # from torch_geometric.data import DataLoader
 from torch.utils.data import DataLoader
@@ -201,10 +196,11 @@ import argparse
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Downstream training')
+    parser.add_argument('--root', type=str, default='our_dataset7', help='root for preparing and loading pretraining data.')
     parser.add_argument('--dataset', type=str,
                         default=['clintox','sider', 'toxcast', 'tox21',   'bace','bbbp','hiv','muv'], nargs='+',
                         help='downstream dataset name')
-    parser.add_argument('--pretrain_path', type=str, default='pretrain/GIN_CPF_01.pth',
+    parser.add_argument('--pretrain_path', type=str, default=None,
                         help="Pretrain model's path.")
     parser.add_argument('--runseed', type=int, nargs='+', default=[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
                         help="Seed for minibatch selection, random initialization.")
@@ -216,6 +212,7 @@ if __name__ == '__main__':
     parser.add_argument('--lr', type=float, default=0.001, help="Learning rate.")
     parser.add_argument('--drop', type=float, default=0, help="Dropout rate.")
     parser.add_argument('--device', type=int, default=0, help="GPU.")
+    parser.add_argument('--input', type=int, default=0)
     args = parser.parse_args()
 
     for dataset_name in args.dataset:
@@ -234,11 +231,9 @@ if __name__ == '__main__':
 
             print("DATASET:", dataset_name)
 
-            mol_dataset = MoleculeDownstreamDataset("our_dataset3/{}".format(dataset_name), dataset=dataset_name)
-
-            frag_dataset = FragmentDataset("our_dataset3/{}".format(dataset_name))
-
-            smiles_list = pd.read_csv('our_dataset3/{}/processed/smiles.csv'.format(dataset_name), header=None)[0].tolist()
+            mol_dataset = MoleculeDownstreamDataset("{}/{}".format(args.root,dataset_name), dataset=dataset_name)
+            frag_dataset = FragmentDataset("{}/{}".format(args.root,dataset_name))
+            smiles_list = pd.read_csv('{}/{}/processed/smiles.csv'.format(args.root,dataset_name), header=None)[0].tolist()
 
             # train_dataset, valid_dataset, test_dataset = scaffold_split(dataset, smiles_list, null_value=0, frac_train=0.8,frac_valid=0.1, frac_test=0.1)
             mol_train_dataset, mol_valid_dataset, mol_test_dataset = scaffold_split(mol_dataset, smiles_list, null_value=0,
@@ -273,7 +268,7 @@ if __name__ == '__main__':
             mol_model.to(device)
             #
             frag_model = GNN_graphpred(num_tasks, emb_dim=args.dim, num_gnn_layers=args.frag_layers, dropout=args.drop,
-                                       graph_pooling='mean', atom=False)
+                                       graph_pooling='mean', atom=False,input=args.input)
             if args.pretrain_path:
                 frag_model.gnn.load_state_dict(check_points['frag_gnn'])
             frag_model.to(device)
@@ -295,7 +290,7 @@ if __name__ == '__main__':
                              lr=args.lr,
                              weight_decay=0)
 
-            scheduler = StepLR(optimizer, step_size=10, gamma=0.3)
+            scheduler = StepLR(optimizer, step_size=10, gamma=0.5)
 
             best_val = 0
             best_epoch = 0

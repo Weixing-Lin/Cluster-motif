@@ -10,7 +10,6 @@ import os.path as osp
 import shutil
 import gzip
 import pandas as pd
-
 import torch
 from torch_geometric.data import InMemoryDataset
 from torch_geometric.data import Data
@@ -99,13 +98,17 @@ class FragmentDataset(InMemoryDataset):
 
 class MoleculePretrainDataset(InMemoryDataset):
     def __init__(self, root, smiles_column=None, data_file_path=None, vocab_file_path=None,
-                 dataset=None, model = None):
+                 dataset=None, model_path = None,device = 0):
+        self.device = torch.device("cuda:" + str(device)) if torch.cuda.is_available() else torch.device("cpu")
+
         self.root = root
         if dataset is not None:
             self.root = root + "/" + dataset
             data_file_path = data_file_path + '/' + dataset + '/raw/{}.csv'.format(dataset)
             if not os.path.exists(self.root):
                 os.makedirs(self.root)
+        else:
+            data_file_path = 'chembl_pretraining_data.csv'
         self.smiles_column = smiles_column
         self.data_file_path = data_file_path
         self.vocab_file_path = vocab_file_path
@@ -116,6 +119,11 @@ class MoleculePretrainDataset(InMemoryDataset):
         self.folder = self.root
 
         self.model = None
+        # if model_path:
+        #     self.model = MolEmbedding(emb_dim=300,num_gnn_layers=5)
+        #     check_points = torch.load(model_path,map_location=self.device)
+        #     self.model.gnn.load_state_dict(check_points['mol_gnn'])
+        #     self.model.to(device)
 
         super(MoleculePretrainDataset, self).__init__(self.folder, transform=None, pre_transform=None)
 
@@ -155,7 +163,7 @@ class MoleculePretrainDataset(InMemoryDataset):
         data_list = []
         right_smiles = []
 
-        frag_frenq = {smiles: 0 for smiles in self.tokenizer.vocab_dict.keys()}
+        # frag_frenq = {smiles: 0 for smiles in self.tokenizer.vocab_dict.keys()}
 
         for i in tqdm(range(len(smiles_list))):
 
@@ -186,7 +194,7 @@ class MoleculePretrainDataset(InMemoryDataset):
             try:
                 for node_i in tree.nodes:
                     node = tree.get_node(node_i)  # 得到对应节点的子图结构
-                    frag_frenq[node.smiles] += 1
+                    # frag_frenq[node.smiles] += 1
                     # for atom in node, set map
                     for atom_i in node.atom_mapping.keys():
                         map[atom_i] = node_i  # 为每个节点构建一个映射关系，从分子节点到motif节点
@@ -288,6 +296,8 @@ def mol_frag_collate(data_list):
 
     batch.edge_batch = []
 
+    batch.my_map = []
+
     cumsum_node = 0
     i_node = 0
 
@@ -325,6 +335,8 @@ def mol_frag_collate(data_list):
             item = data[key]
             item = item + cumsum_frag
             batch[key].append(item)
+
+        batch.my_map.append(data['map'])
 
         for key in no_sum_keys:
             item = data[key]
@@ -491,11 +503,12 @@ if __name__ == '__main__':
                         help='If creation, path to raw data')
     parser.add_argument('--smiles_column', type=str, default='smiles',
                         help='Name of the colum containing smiles in the raw data table')
-    parser.add_argument('--vocab_file_path', type=str, default='our_dataset3/vocab3_final.txt', help='If creation, path to vocab file')
+    parser.add_argument('--vocab_file_path', type=str, default='vocab3_final.txt', help='If creation, path to vocab file')
     args = parser.parse_args()
 
     dataset = MoleculePretrainDataset(root=args.root,
                                       smiles_column=args.smiles_column,
                                       data_file_path=args.data_file_path,
                                       vocab_file_path=args.vocab_file_path,
-                                      dataset='toxcast')
+                                      dataset=None
+                                      )

@@ -74,9 +74,11 @@ class GIN(torch.nn.Module):
         if atom:
             self.x_embedding1 = torch.nn.Embedding(120, emb_dim)
             self.x_embedding2 = torch.nn.Embedding(3, emb_dim)
+            self.x_embedding3 = torch.nn.Embedding(30, emb_dim)
 
             torch.nn.init.xavier_uniform_(self.x_embedding1.weight.data)
             torch.nn.init.xavier_uniform_(self.x_embedding2.weight.data)
+            torch.nn.init.xavier_uniform_(self.x_embedding3.weight.data)
         else:
             self.embedding = nn.Embedding(908,emb_dim)
 
@@ -103,7 +105,7 @@ class GIN(torch.nn.Module):
             raise ValueError("unmatched number of arguments.")
 
         if self.atom:
-            x = self.x_embedding1(x[:,0]) + self.x_embedding2(x[:,1])
+            x = self.x_embedding1(x[:,0]) + self.x_embedding2(x[:,1]) + self.x_embedding3(x[:,2])
         else:
             x = self.embedding(x)
 
@@ -201,10 +203,10 @@ if __name__ == '__main__':
     parser.add_argument('--root', type=str, default='chem_dataset/', help='root for preparing and loading pretraining data.')
     parser.add_argument('--device', type=int, default=0, help='gpu id.')
     parser.add_argument('--epoch', type=int, default=100, help='number of training epochs.')
-    parser.add_argument('--batchsize', type=int, default=1024, help='batch size.')
+    parser.add_argument('--batchsize', type=int, default=256, help='batch size.')
     parser.add_argument('--dim', type=int, default=300, help='number of hidden dimensions.')
-    parser.add_argument('--lr', type=float, default=0.01, help='learning rate.')
-    parser.add_argument('--mol_layers', type=int, default=5, help='number of mol gnn layers.')
+    parser.add_argument('--lr', type=float, default=0.001, help='learning rate.')
+    parser.add_argument('--mol_layers', type=int, default=2, help='number of mol gnn layers.')
     parser.add_argument('--frag_layers', type=int, default=2, help='number of frag gnn layers.')
     parser.add_argument('--alpha', type=float, default=0.4, help='weight hyperparameter.')
     parser.add_argument('--save_path', type=str, default='Model', help='path to save pretrained models.')
@@ -244,6 +246,15 @@ if __name__ == '__main__':
 
             loss = 0
 
+            # mol_adj = (triples_to_adjacency_matrix(batch.edge_index,atom_embedding.shape[0])).to(device)
+            #
+            # atom_embedding_norm = F.normalize(atom_embedding,p = 2 , dim=1)
+            #
+            # mol_smi = torch.sigmoid(torch.matmul(atom_embedding_norm,atom_embedding_norm.T))
+            #
+            # mol_adj = mol_adj.to(torch.float32)
+            # loss += F.binary_cross_entropy(mol_smi.view(-1),mol_adj.view(-1))
+
             unique_labels = range(len(batch.cumsum_node))
             mol_emb = {label: atom_embedding[batch.node_batch == label] for label in unique_labels}
             mol_adj = {label: batch.edge_index[:,batch.edge_batch == label]-batch.cumsum_node[label] for label in unique_labels}
@@ -265,7 +276,7 @@ if __name__ == '__main__':
         scheduler.step(cum_loss)
         print("LOSS ", cum_loss/step)
         if  (epoch + 1) % 10 == 0 or epoch==0:
-            save_path = args.save_path + '/One{}_L2{}.pth'.format(args.mol_layers,epoch + 1)
+            save_path = args.save_path + '/New{}_L2{}.pth'.format(args.mol_layers,epoch + 1)
             torch.save({
                 'mol_gnn': mol_model.gnn.state_dict(),
             }, save_path)

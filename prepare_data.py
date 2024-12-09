@@ -1,458 +1,298 @@
 import torch
-import networkx as nx
-import numpy as np
-from rdkit import Chem
-
-from loader import allowable_features, mol_to_graph_data_obj_simple
-
-import os
-import os.path as osp
-import shutil
-import gzip
+from torch_geometric.nn import MessagePassing
+from torch_geometric.nn import global_add_pool, global_mean_pool, global_max_pool
+from torch_geometric.utils import add_self_loops
+import torch.nn as nn
+import torch.nn.functional as F
 import pandas as pd
+import numpy as np
 
-import torch
-from torch_geometric.data import InMemoryDataset
-from torch_geometric.data import Data
-from torch_geometric.utils import to_networkx
-from networkx import weisfeiler_lehman_graph_hash
+
+class GINConv(MessagePassing):
+    """
+    Extension of GIN aggregation to incorporate edge information by concatenation.
+    Args:
+        emb_dim (int): dimensionality of embeddings for nodes and edges.
+        embed_input (bool): whether to embed input or not.
+
+    See https://arxiv.org/abs/1810.00826
+    """
+
+    def __init__(self, emb_dim, aggr="add"):
+        super(GINConv, self).__init__()
+        # multi-layer perceptron
+        self.mlp = torch.nn.Sequential(torch.nn.Linear(emb_dim, 2 * emb_dim), torch.nn.ReLU(),
+                                       torch.nn.Linear(2 * emb_dim, emb_dim))
+        self.edge_embedding1 = torch.nn.Embedding(5, emb_dim)
+        self.edge_embedding2 = torch.nn.Embedding(3, emb_dim)
+
+        torch.nn.init.xavier_uniform_(self.edge_embedding1.weight.data)
+        torch.nn.init.xavier_uniform_(self.edge_embedding2.weight.data)
+
+        self.aggr = aggr
+
+    def forward(self, x, edge_index, edge_attr):
+        # add self loops in the edge space
+        edge_index = add_self_loops(edge_index, num_nodes=x.size(0))
+
+        if edge_attr != None:
+            # add features corresponding to self-loop edges.
+            self_loop_attr = torch.zeros(x.size(0), 2)
+            self_loop_attr[:, 0] = 4  # bond type for self-loop edge
+            self_loop_attr = self_loop_attr.to(edge_attr.device).to(edge_attr.dtype)
+            edge_attr = torch.cat((edge_attr, self_loop_attr), dim=0)
+
+            edge_embeddings = self.edge_embedding1(edge_attr[:, 0]) + self.edge_embedding2(edge_attr[:, 1])
+        else:
+            edge_embeddings = torch.zeros((edge_index[0].shape[1], x.shape[-1])).to(x.device)
+
+        return self.propagate(edge_index[0], x=x, edge_attr=edge_embeddings)
+
+    def message(self, x_j, edge_attr):
+        return x_j + edge_attr
+
+    def update(self, aggr_out):
+        return self.mlp(aggr_out)
+
+
+class GIN(torch.nn.Module):
+    """
+
+    Args:
+        num_layer (int): the number of GNN layers
+        emb_dim (int): dimensionality of embeddings
+        JK (str): last, concat, max or sum.
+        max_pool_layer (int): the layer from which we use max pool rather than add pool for neighbor aggregation
+        drop_ratio (float): dropout rate
+        gnn_type: gin, gcn, graphsage, gat
+    Output:
+        node representations
+    """
+
+    def __init__(self, num_layer, emb_dim, drop_ratio=0, atom=True):
+        super(GIN, self).__init__()
+        self.num_layer = num_layer
+        self.drop_ratio = drop_ratio
+
+        if self.num_layer < 2:
+            raise ValueError("Number of GNN layers must be greater than 1.")
+
+        if atom:
+            self.x_embedding1 = torch.nn.Embedding(120, emb_dim)
+            self.x_embedding2 = torch.nn.Embedding(3, emb_dim)
+
+            torch.nn.init.xavier_uniform_(self.x_embedding1.weight.data)
+            torch.nn.init.xavier_uniform_(self.x_embedding2.weight.data)
+        else:
+            self.embedding = nn.Embedding(908, emb_dim)
+
+        self.atom = atom
+
+        ###List of MLPs
+        self.gnns = torch.nn.ModuleList()
+        for layer in range(num_layer):
+            self.gnns.append(GINConv(emb_dim))
+
+        ###List of batchnorms
+        self.batch_norms = torch.nn.ModuleList()
+        for layer in range(num_layer):
+            self.batch_norms.append(torch.nn.BatchNorm1d(emb_dim))
+
+    # def forward(self, x, edge_index, edge_attr):
+    def forward(self, *argv):
+        if len(argv) == 3:
+            x, edge_index, edge_attr = argv[0], argv[1], argv[2]
+        elif len(argv) == 1:
+            data = argv[0]
+            x, edge_index, edge_attr = data.x, data.edge_index, data.edge_attr
+        else:
+            raise ValueError("unmatched number of arguments.")
+
+        if self.atom:
+            x = self.x_embedding1(x[:, 0]) + self.x_embedding2(x[:, 1])
+        else:
+            x = self.embedding(x)
+
+        h_list = [x]
+        for layer in range(self.num_layer):
+            h = self.gnns[layer](h_list[layer], edge_index, edge_attr)
+            h = self.batch_norms[layer](h)
+            # h = F.dropout(F.relu(h), self.drop_ratio, training = self.training)
+            if layer == self.num_layer - 1:
+                # remove relu for the last layer
+                h = F.dropout(h, self.drop_ratio, training=self.training)
+            else:
+                h = F.dropout(F.relu(h), self.drop_ratio, training=self.training)
+            h_list.append(h)
+
+        ### Different implementations of Jk-concat
+        node_representation = h_list[-1]
+
+        return node_representation
+
+
+class MolEmbedding(torch.nn.Module):
+    def __init__(self,
+                 emb_dim=300,
+                 num_gnn_layers=5,
+                 dropout=0.0):
+        super(MolEmbedding, self).__init__()
+
+        self.gnn = GIN(num_layer=num_gnn_layers,
+                       emb_dim=emb_dim,
+                       drop_ratio=dropout,
+                       atom=True)
+
+        self.pool = global_mean_pool
+
+    def forward(self, x, edge_index, batch, edge_attr=None):
+        x = self.gnn(x, edge_index, edge_attr)
+        return x
+
+
+def triples_to_adjacency_matrix(triples, num_nodes, directed=False):
+    adj_matrix = np.zeros((num_nodes, num_nodes))
+
+    for i in range(triples.shape[1]):
+        node1 = triples[0, i].item()  # 获取节点1
+        node2 = triples[1, i].item()  # 获取节点2
+
+        adj_matrix[node1][node2] = 1
+
+    I_matrix = np.eye(num_nodes)  # 生成单位矩阵
+    adj_matrix += I_matrix/2
+    return torch.tensor(adj_matrix)
+
+
+def info_nce_loss(node_embeddings, adj_matrix, temperature=1):
+    """
+    使用InfoNCE对比损失，使相邻节点的embedding更相似
+    :param node_embeddings: 节点的embedding矩阵, shape = (num_nodes, embedding_dim)
+    :param adj_matrix: 邻接矩阵, shape = (num_nodes, num_nodes)
+    :param temperature: 温度参数，用于控制相似性分布的平滑程度
+    :return: InfoNCE损失
+    """
+    num_nodes = node_embeddings.shape[0]
+
+    # 计算节点的相似性矩阵（点积相似度）
+    similarity_matrix = torch.mm(node_embeddings, node_embeddings.T) / temperature
+
+    # 使用掩码矩阵提取正样本（邻接矩阵中有边的节点对）
+    positive_mask = adj_matrix.clone().float()  # 有边的节点对作为正样本
+
+    # 构造 InfoNCE 损失
+    # 正样本分子：选择有边的节点对的相似性，取log
+    pos_sim = similarity_matrix * positive_mask
+    pos_loss = torch.logsumexp(pos_sim, dim=1)
+
+    # 全部节点对（包含负样本和正样本）的分母
+    all_sim = torch.logsumexp(similarity_matrix, dim=1)
+
+    # InfoNCE 损失公式
+    info_nce_loss = -(pos_loss - all_sim).mean()
+    return info_nce_loss
+
+
+from prepare_data_old import MoleculePretrainDataset, mol_frag_collate
+from torch.utils.data import DataLoader
+from torch.optim.lr_scheduler import ReduceLROnPlateau
+from torch.optim import AdamW
+from torch_scatter import scatter
+from torch.nn import CrossEntropyLoss, L1Loss
 from tqdm import tqdm
-from mol_bpe import Tokenizer
-
-organic_major_ish = {'[C]', '[O]', '[N]', '[F]', '[Cl]', '[Br]', '[I]', '[S]', '[P]', '[B]', '[H]'}
-
-from loader import MoleculeDataset as MoleculeDownstreamDataset
-
-
-class FragmentDataset(InMemoryDataset):
-    def __init__(self, root, data_file_path=None, vocab_file_path=None):
-
-        self.data_file_path = data_file_path
-        self.vocab_file_path = vocab_file_path
-        if self.vocab_file_path:
-            self.tokenizer = Tokenizer(vocab_file_path)
-            self.vocab_dict = {smiles: i for i, smiles in enumerate(self.tokenizer.vocab_dict.keys())}
-        self.folder = root
-
-        super(FragmentDataset, self).__init__(self.folder, transform=None, pre_transform=None)
-
-        self.data, self.slices = torch.load(self.processed_paths[0])
-
-    @property
-    def raw_file_names(self):
-        return 'data.csv.gz'
-
-    @property
-    def processed_file_names(self):
-        return 'geometric_data_processed.pt'
-
-    def process(self):
-        data_df = pd.read_csv(self.data_file_path, names=['smiles'])
-
-        if data_df.isnull().values.any():
-            raise ValueError("Missing values found in the data file.")
-
-        smiles_list = data_df['smiles']
-
-        data_list = []
-        for i in tqdm(range(len(smiles_list))):
-
-            data = Data()
-
-            smiles = smiles_list[i]
-            try:
-                tree = self.tokenizer(smiles)
-            except:
-                print("Unable to process SMILES:", smiles)
-                continue
-
-            # Manually consructing the fragment graph
-            frag = [[0] for _ in range(len(tree.nodes))]
-            frag_edge_index = [[], []]
-
-            try:
-                for node_i in tree.nodes:
-                    node = tree.get_node(node_i)
-                    for atom_i in node.atom_mapping.keys():
-                        # extend frag
-                        node_smile = node.smiles
-                        if node_smile in organic_major_ish:
-                            node_smile = node_smile[1:-1]
-                        frag[node_i][0] = self.vocab_dict[node_smile]
-                for src, dst in tree.edges:
-                    # extend edge index
-                    frag_edge_index[0].extend([src, dst])
-                    frag_edge_index[1].extend([dst, src])
-            except KeyError as e:
-                print("Error in matching subgraphs", e, smiles)
-                continue
-
-            data.frag = torch.LongTensor(frag)
-            data.frag_edge_index = torch.LongTensor(frag_edge_index)
-
-            data_list.append(data)
-
-        data, slices = self.collate(data_list)
-
-        torch.save((data, slices), self.processed_paths[0])
-
-
-class MoleculePretrainDataset(InMemoryDataset):
-    def __init__(self, root, smiles_column=None, data_file_path=None, vocab_file_path=None):
-
-        self.smiles_column = smiles_column
-        self.data_file_path = data_file_path
-        self.vocab_file_path = vocab_file_path
-        if self.vocab_file_path:
-            self.tokenizer = Tokenizer(vocab_file_path)
-            self.vocab_dict = {smiles: i for i, smiles in enumerate(self.tokenizer.vocab_dict.keys())}
-        self.folder = root
-
-        super(MoleculePretrainDataset, self).__init__(self.folder, transform=None, pre_transform=None)
-
-        self.data, self.slices = torch.load(self.processed_paths[0])
-
-    @property
-    def raw_file_names(self):
-        return 'data.csv.gz'
-
-    @property
-    def processed_file_names(self):
-        return 'geometric_data_processed.pt'
-
-    def process(self):
-        data_df = pd.read_csv(self.data_file_path)
-
-        if not (self.smiles_column in data_df.columns):
-            raise ValueError("The specified SMILES column name is not found in the data file.")
-
-        if data_df.isnull().values.any():
-            raise ValueError("Missing values found in the data file.")
-
-        tasks = [column for column in data_df.columns if column != self.smiles_column]
-        smiles_list = data_df[self.smiles_column]
-        task_list = data_df[tasks]
-        frag_frenq = {smiles:0 for smiles in self.tokenizer.vocab_dict.keys()}
-
-        data_list = []
-        for i in tqdm(range(len(smiles_list))):
-
-            data = Data()
-
-            smiles = smiles_list[i]
-            task_labels = task_list.iloc[i].values
-            mol = Chem.MolFromSmiles(smiles)
-            data = mol_to_graph_data_obj_simple(mol)
-            data.y = torch.Tensor(task_labels)
-            try:
-                tree = self.tokenizer(smiles)
-            except:
-                print("Unable to process SMILES:", smiles)
-                continue
-
-            # Manually consructing the fragment graph
-            map = [0] * data.num_nodes
-            frag = [[0] for _ in range(len(tree.nodes))]
-            frag_edge_index = [[], []]
-
-            try:
-                for node_i in tree.nodes:
-                    node = tree.get_node(node_i)
-                    frag_frenq[node.smiles] += 1
-                    # for atom in node, set map
-                    for atom_i in node.atom_mapping.keys():
-                        map[atom_i] = node_i
-                        # extend frag
-                        frag[node_i][0] = self.vocab_dict[node.smiles]
-                for src, dst in tree.edges:
-                    # extend edge index
-                    frag_edge_index[0].extend([src, dst])
-                    frag_edge_index[1].extend([dst, src])
-            except KeyError as e:
-                print("Error in matching subgraphs", e)
-                continue
-
-            unique_frag = torch.LongTensor(list(set([frag[i][0] for i in range(len(frag))])))
-            frag_unique = torch.zeros(3200).index_fill_(0, unique_frag, 1).type(torch.LongTensor)
-
-            data.map = torch.LongTensor(map)
-            data.frag = torch.LongTensor(frag)
-            data.frag_edge_index = torch.LongTensor(frag_edge_index)
-            data.frag_unique = frag_unique
-
-            data_list.append(data)
-
-        tree_dict = {}
-        hash_str_list = []
-        for data in data_list:
-            tree = Data()
-            tree.x = data.frag
-            tree.edge_index = data.frag_edge_index
-            nx_graph = to_networkx(tree, to_undirected=True)
-            hash_str = weisfeiler_lehman_graph_hash(nx_graph)
-            if hash_str not in tree_dict:
-                tree_dict[hash_str] = len(tree_dict)
-            hash_str_list.append(hash_str)
-
-        tree = []
-        for hash_str in hash_str_list:
-            tree.append(tree_dict[hash_str])
-
-        for i, data in enumerate(data_list):
-            data.tree = tree[i]
-
-        if self.pre_transform is not None:
-            data_list = [self.pre_transform(data) for data in data_list]
-
-        data, slices = self.collate(data_list)
-
-        torch.save((data, slices), self.processed_paths[0])
-        # with open("vocab_final.txt", "w") as file:
-        #     for smiles in self.tokenizer.vocab_dict.keys():
-        #         file.write(smiles + self.tokenizer.vocab_dict[smiles][0] + frag_frenq[smiles])
-
-def cat_dim(self, key):
-    return -1 if key == "edge_index" else 0
-
-
-def cumsum(self, key, item):
-    r"""If :obj:`True`, the attribute :obj:`key` with content :obj:`item`
-    should be added up cumulatively before concatenated together.
-    .. note::
-        This method is for internal use only, and should only be overridden
-        if the batch concatenation process is corrupted for a specific data
-        attribute.
-    """
-    return key == "edge_index"
-
-
-def mol_frag_collate(data_list):
-    r"""Constructs a batch object from a python list holding
-    :class:`torch_geometric.data.Data` objects.
-    The assignment vector :obj:`batch` is created on the fly."""
-
-    batch = Data()
-    # keys follow node
-    node_sum_keys = ["edge_index"]
-    # keys follow frag
-    frag_sum_keys = ["frag_edge_index", "map"]
-    # no sum keys
-    no_sum_keys = ["edge_attr",
-                   "x",
-                   "frag",
-                   "frag_unique"]
-
-    for key in node_sum_keys + frag_sum_keys + no_sum_keys:
-        batch[key] = []
-
-    batch.y = []
-
-    batch.node_batch_size = []
-    batch.node_batch = []
-
-    batch.frag_batch_size = []
-    batch.frag_batch = []
-
-    cumsum_node = 0
-    i_node = 0
-
-    cumsum_frag = 0
-    i_frag = 0
-
-    for data in data_list:
-        num_nodes = data.x.shape[0]
-
-        num_frags = data.frag.shape[0]
-
-        batch.node_batch_size.append(num_nodes)
-
-        batch.frag_batch_size.append(num_frags)
-
-        batch.node_batch.append(torch.full((num_nodes,), i_node, dtype=torch.long))
-
-        batch.frag_batch.append(torch.full((num_frags,), i_frag, dtype=torch.long))
-
-        batch.y.append(data.y)
-
-        for key in node_sum_keys:
-            item = data[key]
-            item = item + cumsum_node
-            batch[key].append(item)
-
-        for key in frag_sum_keys:
-            item = data[key]
-            item = item + cumsum_frag
-            batch[key].append(item)
-
-        for key in no_sum_keys:
-            item = data[key]
-            batch[key].append(item)
-
-        cumsum_node += num_nodes
-        i_node += 1
-
-        cumsum_frag += num_frags
-        i_frag += 1
-
-    batch.x = torch.cat(batch.x, dim=0)
-    batch.edge_index = torch.cat(batch.edge_index, dim=-1)
-    batch.edge_attr = torch.cat(batch.edge_attr, dim=0)
-    batch.frag = torch.cat(batch.frag, dim=0)
-    batch.frag_edge_index = torch.cat(batch.frag_edge_index, dim=-1)
-    batch.frag_unique = torch.cat(batch.frag_unique, dim=0)
-    batch.map = torch.cat(batch.map, dim=-1)
-    # for key in keys:
-    #     batch[key] = torch.cat(
-    #         batch[key], dim=batch.cat_dim(key))
-    batch.node_batch = torch.cat(batch.node_batch, dim=-1)
-    batch.node_batch_size = torch.tensor(batch.node_batch_size)
-    batch.frag_batch = torch.cat(batch.frag_batch, dim=-1)
-    batch.frag_batch_size = torch.tensor(batch.frag_batch_size)
-
-    batch.y = torch.stack(batch.y)
-
-    batch.tree = torch.LongTensor([data.tree for data in data_list])
-
-    return batch.contiguous()
-
-
-def cat_dim(self, key):
-    return -1 if key == "edge_index" else 0
-
-
-def cumsum(self, key, item):
-    r"""If :obj:`True`, the attribute :obj:`key` with content :obj:`item`
-    should be added up cumulatively before concatenated together.
-    .. note::
-        This method is for internal use only, and should only be overridden
-        if the batch concatenation process is corrupted for a specific data
-        attribute.
-    """
-    return key in "edge_index"
-
-
-from torch.utils.data import Dataset
-from torch_geometric.data import Data
-
-
-class CombinedDataset(Dataset):
-    def __init__(self, mol_dataset, frag_dataset):
-        assert len(mol_dataset) == len(frag_dataset)
-        self.mol_dataset = mol_dataset
-        self.frag_dataset = frag_dataset
-
-    def __len__(self):
-        return len(self.mol_dataset)
-
-    def __getitem__(self, idx):
-        mol_data = self.mol_dataset[idx]
-        frag_data = self.frag_dataset[idx]
-        data = Data()
-        data.y = mol_data.y
-        data.x = mol_data.x
-        data.edge_index = mol_data.edge_index
-        data.edge_attr = mol_data.edge_attr
-        data.frag = frag_data.frag
-        data.frag_edge_index = frag_data.frag_edge_index
-        return data
-
-
-def combine_mol_frag_collate(data_list):
-    r"""Constructs a batch object from a python list holding
-    :class:`torch_geometric.data.Data` objects.
-    The assignment vector :obj:`batch` is created on the fly."""
-
-    batch = Data()
-    # keys follow node
-    node_sum_keys = ["edge_index"]
-    # keys follow frag
-    frag_sum_keys = ["frag_edge_index"]
-    # no sum keys
-    no_sum_keys = ["edge_attr",
-                   "x",
-                   "frag"]
-
-    for key in node_sum_keys + frag_sum_keys + no_sum_keys:
-        batch[key] = []
-
-    batch.y = []
-
-    batch.node_batch_size = []
-    batch.node_batch = []
-
-    batch.frag_batch_size = []
-    batch.frag_batch = []
-
-    cumsum_node = 0
-    i_node = 0
-
-    cumsum_frag = 0
-    i_frag = 0
-
-    for data in data_list:
-        num_nodes = data.x.shape[0]
-
-        num_frags = data.frag.shape[0]
-
-        batch.node_batch_size.append(num_nodes)
-
-        batch.frag_batch_size.append(num_frags)
-
-        batch.node_batch.append(torch.full((num_nodes,), i_node, dtype=torch.long))
-
-        batch.frag_batch.append(torch.full((num_frags,), i_frag, dtype=torch.long))
-
-        batch.y.append(data.y)
-
-        for key in node_sum_keys:
-            item = data[key]
-            item = item + cumsum_node
-            batch[key].append(item)
-
-        for key in frag_sum_keys:
-            item = data[key]
-            item = item + cumsum_frag
-            batch[key].append(item)
-
-        for key in no_sum_keys:
-            item = data[key]
-            batch[key].append(item)
-
-        cumsum_node += num_nodes
-        i_node += 1
-
-        cumsum_frag += num_frags
-        i_frag += 1
-
-    batch.x = torch.cat(batch.x, dim=0)
-    batch.edge_index = torch.cat(batch.edge_index, dim=-1)
-    batch.edge_attr = torch.cat(batch.edge_attr, dim=0)
-    batch.frag = torch.cat(batch.frag, dim=0)
-    batch.frag_edge_index = torch.cat(batch.frag_edge_index, dim=-1)
-    # for key in keys:
-    #     batch[key] = torch.cat(
-    #         batch[key], dim=batch.cat_dim(key))
-    batch.node_batch = torch.cat(batch.node_batch, dim=-1)
-    batch.node_batch_size = torch.tensor(batch.node_batch_size)
-    batch.frag_batch = torch.cat(batch.frag_batch, dim=-1)
-    batch.frag_batch_size = torch.tensor(batch.frag_batch_size)
-
-    batch.y = torch.stack(batch.y)
-
-    return batch.contiguous()
-
+from info_nce import InfoNCE
 
 import argparse
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description='Prepare molecular data')
-    parser.add_argument('--root', type=str, default='./ours_dataset', help='Path to the data folder')
-    parser.add_argument('--data_file_path', type=str,default='chembl_pretraining_data.csv', help='If creation, path to raw data')
-    parser.add_argument('--smiles_column', type=str,default='smiles', help='Name of the colum containing smiles in the raw data table')
-    parser.add_argument('--vocab_file_path', type=str,default='output.txt', help='If creation, path to vocab file')
+    parser = argparse.ArgumentParser(description='Predictive pretraining')
+    parser.add_argument('--root', type=str, default='chem_dataset/',
+                        help='root for preparing and loading pretraining data.')
+    parser.add_argument('--device', type=int, default=4, help='gpu id.')
+    parser.add_argument('--epoch', type=int, default=100, help='number of training epochs.')
+    parser.add_argument('--batchsize', type=int, default=1024, help='batch size.')
+    parser.add_argument('--dim', type=int, default=300, help='number of hidden dimensions.')
+    parser.add_argument('--lr', type=float, default=0.01, help='learning rate.')
+    parser.add_argument('--mol_layers', type=int, default=3, help='number of mol gnn layers.')
+    parser.add_argument('--frag_layers', type=int, default=2, help='number of frag gnn layers.')
+    parser.add_argument('--alpha', type=float, default=0.4, help='weight hyperparameter.')
+    parser.add_argument('--save_path', type=str, default='Model', help='path to save pretrained models.')
     args = parser.parse_args()
 
-    dataset = MoleculePretrainDataset(root=args.root,
-                                      smiles_column=args.smiles_column,
-                                      data_file_path=args.data_file_path,
-                                      vocab_file_path=args.vocab_file_path)
+    dataset = MoleculePretrainDataset(root=args.root)
+
+    loader = DataLoader(dataset, batch_size=args.batchsize, collate_fn=mol_frag_collate, shuffle=True)
+
+    device = torch.device("cuda:" + str(args.device)) if torch.cuda.is_available() else torch.device("cpu")
+
+    prop = args.alpha
+
+    soure_model = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
+    target_model = MolEmbedding(emb_dim=args.dim, num_gnn_layers=args.mol_layers)
+
+    soure_model.to(device)
+    target_model.to(device)
+
+    optimizer = AdamW(list(soure_model.parameters())+list(target_model.parameters()),
+                      lr=args.lr)
+    scheduler = ReduceLROnPlateau(optimizer,
+                                   patience=5)
+
+    # optimizer1 = AdamW(list(soure_model.parameters()),
+    #                   lr=args.lr)
+    # optimizer2 = AdamW(list(target_model.parameters()),
+    #                   lr=args.lr)
+    # scheduler1 = ReduceLROnPlateau(optimizer1,
+    #                               patience=5)
+    # scheduler2 = ReduceLROnPlateau(optimizer2,
+    #                               patience=5)
+
+    for epoch in range(args.epoch):
+
+        print("EPOCH ", epoch)
+
+        soure_model.train()
+        target_model.train()
+
+        cum_loss = 0
+
+        for step, batch in enumerate(tqdm(loader, desc="Train")):
+
+            batch = batch.to(device)
+
+            soure_embedding = soure_model(batch.x, batch.edge_index, batch.node_batch, batch.edge_attr)
+            target_embedding = target_model(batch.x, batch.edge_index, batch.node_batch, batch.edge_attr)
+
+            loss = 0
+
+            unique_labels = range(len(batch.cumsum_node))
+            mol_soure_emb = {label: soure_embedding[batch.node_batch == label] for label in unique_labels}
+            mol_target_emb = {label: target_embedding[batch.node_batch == label] for label in unique_labels}
+            mol_adj = {label: batch.edge_index[:, batch.edge_batch == label] - batch.cumsum_node[label] for label in
+                       unique_labels}
+            for mol in range(len(batch.cumsum_node)):
+                mol_soure_x = mol_soure_emb[mol]
+                mol_target_x = mol_target_emb[mol]
+                mol_soure_x_norm = F.normalize(mol_soure_x, p=2, dim=1)
+                mol_target_x_norm = F.normalize(mol_target_x, p=2, dim=1)
+                mol_smi = torch.sigmoid(torch.matmul(mol_soure_x_norm, mol_target_x_norm.T))
+
+                mol_a = mol_adj[mol]
+                mol_matrix = triples_to_adjacency_matrix(mol_a, batch.node_batch_size[mol]).to(device).float()
+
+                loss += F.binary_cross_entropy(mol_smi.view(-1), mol_matrix.view(-1))
+
+            loss /= args.batchsize
+            optimizer.zero_grad()
+            loss.backward()
+            optimizer.step()
+            cum_loss += float(loss.cpu().item())
+        scheduler.step(cum_loss)
+        print("LOSS ", cum_loss / step)
+        if (epoch + 1) % 10 == 0:
+            save_path = args.save_path + '/Two{}_L2{}.pth'.format(args.mol_layers, epoch + 1)
+            torch.save({
+                'soure_gnn': soure_model.gnn.state_dict(),
+                'target_gnn': target_model.gnn.state_dict(),
+            }, save_path)
+
